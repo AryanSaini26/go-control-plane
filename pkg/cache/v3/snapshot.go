@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"sync"
 
 	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
@@ -33,6 +34,10 @@ type Snapshot struct {
 	// Resources, such as a control plane's own resource types. The snapshot cache
 	// serves them like the built-in types; Consistent does not check them.
 	customResources map[resource.Type]Resources
+
+	// versionMapMu guards lazy initialization and reads of VersionMap,
+	// inheritedVersions, marshaled, and keepMarshaled.
+	versionMapMu sync.RWMutex
 
 	// VersionMap holds the current hash map of all resources in the snapshot.
 	// This field should remain nil until it is used, at which point should be
@@ -254,6 +259,11 @@ func (s *Snapshot) GetVersion(typeURL resource.Type) string {
 
 // GetVersionMap will return the internal version map of the currently applied snapshot.
 func (s *Snapshot) GetVersionMap(typeURL string) map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.versionMapMu.RLock()
+	defer s.versionMapMu.RUnlock()
 	return s.VersionMap[typeURL]
 }
 
@@ -262,6 +272,16 @@ func (s *Snapshot) ConstructVersionMap() error {
 	if s == nil {
 		return errors.New("missing snapshot")
 	}
+
+	s.versionMapMu.RLock()
+	if s.VersionMap != nil {
+		s.versionMapMu.RUnlock()
+		return nil
+	}
+	s.versionMapMu.RUnlock()
+
+	s.versionMapMu.Lock()
+	defer s.versionMapMu.Unlock()
 
 	// The snapshot resources never change, so no need to ever rebuild.
 	if s.VersionMap != nil {
@@ -309,18 +329,40 @@ func (s *Snapshot) ConstructVersionMap() error {
 	return nil
 }
 
+func (s *Snapshot) enableKeepMarshaled() {
+	if s == nil {
+		return
+	}
+	s.versionMapMu.Lock()
+	s.keepMarshaled = true
+	s.versionMapMu.Unlock()
+}
+
 // inheritVersions records, for each resource that is the same object under the same
 // name in prev, the version prev already computed, so ConstructVersionMap can skip
 // encoding and hashing it. It relies on resources never being modified once they are
 // part of a snapshot.
 func (s *Snapshot) inheritVersions(prev *Snapshot) {
-	if s == nil || prev == nil || s == prev || s.VersionMap != nil || prev.VersionMap == nil {
+	if s == nil || prev == nil || s == prev {
+		return
+	}
+
+	prev.versionMapMu.RLock()
+	prevVersionMap := prev.VersionMap
+	prev.versionMapMu.RUnlock()
+	if prevVersionMap == nil {
+		return
+	}
+
+	s.versionMapMu.Lock()
+	defer s.versionMapMu.Unlock()
+	if s.VersionMap != nil {
 		return
 	}
 
 	for typeURL, resources := range s.allResources() {
 		prevItems := prev.getResources(typeURL).Items
-		prevVersions := prev.VersionMap[typeURL]
+		prevVersions := prevVersionMap[typeURL]
 		if len(prevItems) == 0 || len(prevVersions) == 0 {
 			continue
 		}
@@ -345,5 +387,10 @@ func (s *Snapshot) inheritVersions(prev *Snapshot) {
 // getMarshaledResource returns the bytes encoded for name while building the version
 // map, if any.
 func (s *Snapshot) getMarshaledResource(typeURL, name string) []byte {
+	if s == nil {
+		return nil
+	}
+	s.versionMapMu.RLock()
+	defer s.versionMapMu.RUnlock()
 	return s.marshaled[typeURL][name]
 }

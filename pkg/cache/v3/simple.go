@@ -291,7 +291,7 @@ func (cache *snapshotCache) SetSnapshot(ctx context.Context, node string, snapsh
 
 	cache.log.Debugf("setting snapshot for node %s", node)
 	if next, ok := snapshot.(*Snapshot); ok && cache.reuseUnchangedResources {
-		next.keepMarshaled = true
+		next.enableKeepMarshaled()
 		if prev, ok := cache.snapshots[node].(*Snapshot); ok {
 			next.inheritVersions(prev)
 		}

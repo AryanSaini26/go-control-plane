@@ -624,3 +624,58 @@ func TestAvertPanicForWatchOnNonExistentSnapshot(t *testing.T) {
 
 	<-responder
 }
+
+func TestSnapshotVersionMapConcurrentAccess(t *testing.T) {
+	sc := cache.NewSnapshotCache(false, cache.IDHash{}, nil)
+	snap, err := cache.NewSnapshot("1", map[rsrc.Type][]types.Resource{
+		rsrc.ClusterType: {resource.MakeCluster(resource.Ads, "cluster-a")},
+	})
+	require.NoError(t, err)
+	require.NoError(t, sc.SetSnapshot(context.Background(), "node-1", snap))
+
+	gotSnap, err := sc.GetSnapshot("node-1")
+	require.NoError(t, err)
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(3)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		req := &cache.DeltaRequest{
+			Node:                   &core.Node{Id: "node-1"},
+			TypeUrl:                rsrc.ClusterType,
+			ResourceNamesSubscribe: []string{"cluster-a"},
+		}
+		sub := stream.NewDeltaSubscription(req.ResourceNamesSubscribe, nil, nil, false)
+		respCh := make(chan cache.DeltaResponse, 1)
+		cancel, watchErr := sc.CreateDeltaWatch(req, sub, respCh)
+		assert.NoError(t, watchErr)
+		if cancel != nil {
+			defer cancel()
+		}
+		<-respCh
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for range 50 {
+			_ = gotSnap.GetVersionMap(rsrc.ClusterType)
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		assert.NoError(t, gotSnap.ConstructVersionMap())
+	}()
+
+	close(start)
+	wg.Wait()
+
+	vm := gotSnap.GetVersionMap(rsrc.ClusterType)
+	require.NotEmpty(t, vm["cluster-a"])
+}
+
